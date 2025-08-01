@@ -34,7 +34,7 @@ class SocketService {
 
 		this.socket.on('transformed-audio', (data: TransformedAudioData) => {
 			console.log('🎵 SOCKET: Received transformed-audio event:', {
-				dataSize: data.audioData ? data.audioData.length : 'null',
+				dataSize: data.audioData ? data.audioData.byteLength : 'null',
 				timestamp: data.timestamp,
 				audioDataType: typeof data.audioData,
 			});

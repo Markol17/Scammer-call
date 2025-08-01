@@ -81,7 +81,7 @@ export const AudioControls: React.FC<AudioControlsProps> = ({
 				dataKeys: Object.keys(data),
 				audioDataType: typeof data.audioData,
 				audioDataConstructor: data.audioData?.constructor?.name,
-				audioDataLength: data.audioData?.length || data.audioData?.byteLength,
+				audioDataLength: data.audioData?.byteLength,
 				timestamp: data.timestamp,
 				fullDataStructure: data,
 			});
