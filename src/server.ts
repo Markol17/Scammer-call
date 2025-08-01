@@ -134,19 +134,57 @@ io.on('connection', (socket) => {
 
 	socket.on('audio-stream', async (data: AudioStreamData) => {
 		try {
-			// Transform the voice in real-time
+			// Debug: Log audio sample size to detect chunking vs complete samples
 			const audioBuffer = Buffer.from(data.audioData);
+			const sampleSizeKB = (audioBuffer.length / 1024).toFixed(1);
+			const sampleType = audioBuffer.length > 10000 ? 'COMPLETE_SAMPLE' : 'SMALL_CHUNK';
+
+			console.log(`🎵 Audio received: ${sampleSizeKB}KB (${sampleType}) for voice ${data.voiceId}`);
+
+			// Check if input audio has any actual content (not just silence)
+			const audioSamples = new Int16Array(audioBuffer.buffer, audioBuffer.byteOffset, audioBuffer.byteLength / 2);
+			let maxAmplitude = 0;
+			let nonZeroSamples = 0;
+
+			for (let i = 0; i < audioSamples.length; i++) {
+				const amplitude = Math.abs(audioSamples[i]);
+				if (amplitude > maxAmplitude) maxAmplitude = amplitude;
+				if (amplitude > 100) nonZeroSamples++; // Count samples above noise floor
+			}
+
+			const audioLevel = ((maxAmplitude / 32767) * 100).toFixed(1); // Convert to percentage
+			const contentPercent = ((nonZeroSamples / audioSamples.length) * 100).toFixed(1);
+
+			console.log(`🎙️ Input audio analysis: Max level: ${audioLevel}%, Content: ${contentPercent}%`);
+
+			if (maxAmplitude < 1000) {
+				console.warn(`⚠️ Input audio is very quiet (max level: ${audioLevel}%) - this will result in silent output`);
+			}
+
+			// Transform the voice
 			const transformedAudio = await voiceService.transformVoice(audioBuffer, data.voiceId);
 
-			// Send transformed audio back
+			console.log(`✅ Voice transformation successful: ${(transformedAudio.length / 1024).toFixed(1)}KB output`);
+
+			// Debug: Save transformed audio to file for manual inspection
+			if (process.env.DEBUG_SAVE_AUDIO === 'true') {
+				const fs = require('fs');
+				const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
+				const filename = `debug-transformed-${timestamp}.mp3`;
+				fs.writeFileSync(filename, transformedAudio);
+				console.log(`💾 Debug: Saved transformed audio to ${filename}`);
+			}
+
+			// Send transformed audio back as Buffer (Socket.io handles serialization)
 			const response: TransformedAudioData = {
 				audioData: transformedAudio,
 				timestamp: Date.now(),
 			};
 
+			console.log(`📤 Sending ${(transformedAudio.length / 1024).toFixed(1)}KB transformed audio to client`);
 			socket.emit('transformed-audio', response);
 		} catch (error) {
-			console.error('Audio processing error:', error);
+			console.error('❌ Audio processing error:', error);
 			socket.emit('error', { message: 'Audio processing failed' });
 		}
 	});
@@ -371,14 +409,9 @@ server.listen(PORT, async () => {
 	console.log(`🚀 Server running on port ${PORT}`);
 	console.log(`📡 Media Stream WebSocket integrated on same port`);
 
-	// Get dynamic ngrok URL and update global variable
 	const ngrokUrl = await getNgrokUrl();
 	console.log(`🔗 Ngrok URL: ${ngrokUrl}`);
-	console.log(`🎵 Twilio webhook URL: ${ngrokUrl}/voice-response`);
-
-	if (ngrokUrl !== config.server.ngrokUrl) {
-		console.log(`✨ Auto-detected ngrok URL (overriding config)`);
-	}
+	console.log(`🪝 Twilio webhook URL: ${ngrokUrl}/voice-response`);
 });
 
 export { app, io, server };

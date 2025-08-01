@@ -33,6 +33,11 @@ class SocketService {
 		});
 
 		this.socket.on('transformed-audio', (data: TransformedAudioData) => {
+			console.log('🎵 SOCKET: Received transformed-audio event:', {
+				dataSize: data.audioData ? data.audioData.length : 'null',
+				timestamp: data.timestamp,
+				audioDataType: typeof data.audioData,
+			});
 			this.emit('transformed-audio', data);
 		});
 

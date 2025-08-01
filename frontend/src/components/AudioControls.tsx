@@ -27,12 +27,25 @@ export const AudioControls: React.FC<AudioControlsProps> = ({
 	const { startRecording, stopRecording } = useAudio();
 	const { sendAudioStream, updateVoiceSettings, onTransformedAudio } = useSocket();
 
-	// Initialize Audio Context
+	// Initialize Audio Context and check microphone permissions
 	useEffect(() => {
+		// Initialize AudioContext (keeping for future use)
 		audioContextRef.current = new (window.AudioContext || (window as any).webkitAudioContext)();
+
+		// Resume AudioContext on user interaction (required by browsers)
+		const resumeAudioContext = async () => {
+			if (audioContextRef.current?.state === 'suspended') {
+				await audioContextRef.current.resume();
+			}
+		};
+
+		// Add click listener to resume audio context
+		document.addEventListener('click', resumeAudioContext, { once: true });
+
 		checkMicrophonePermission();
 
 		return () => {
+			document.removeEventListener('click', resumeAudioContext);
 			if (audioContextRef.current) {
 				audioContextRef.current.close();
 			}
@@ -63,17 +76,39 @@ export const AudioControls: React.FC<AudioControlsProps> = ({
 	// Handle transformed audio playback
 	React.useEffect(() => {
 		const cleanup = onTransformedAudio(async (data) => {
+			console.log('🎵 REACT: onTransformedAudio callback triggered');
+			console.log('🎵 REACT: Received data structure:', {
+				dataKeys: Object.keys(data),
+				audioDataType: typeof data.audioData,
+				audioDataConstructor: data.audioData?.constructor?.name,
+				audioDataLength: data.audioData?.length || data.audioData?.byteLength,
+				timestamp: data.timestamp,
+				fullDataStructure: data,
+			});
+
 			setHasTransformedAudio(true);
 			setIsTestingVoice(false);
-			onLog('✅ Voice transformation successful! Playing audio...', 'success');
+			onLog('✅ Voice transformation received! Analyzing data...', 'success');
 
 			try {
 				// Convert ArrayBuffer to base64 for playback
 				const base64Audio = arrayBufferToBase64(data.audioData);
+				console.log('🔍 Audio analysis:', {
+					size: `${(data.audioData.byteLength / 1024).toFixed(1)}KB`,
+					base64Length: base64Audio.length,
+					firstBytes: Array.from(new Uint8Array(data.audioData).slice(0, 8))
+						.map((b) => b.toString(16).padStart(2, '0'))
+						.join(' '),
+				});
+
 				await playTransformedAudio(base64Audio);
-				onStatus('success', 'Voice test completed - you can hear your transformed voice!');
+				onStatus('success', 'Voice test completed - you should hear your transformed voice!');
 			} catch (error) {
-				onLog('❌ Error playing transformed audio', 'error');
+				console.error('🎵 REACT: Error in transformed audio handler:', error);
+				onLog(
+					`❌ Error playing transformed audio: ${error instanceof Error ? error.message : 'Unknown error'}`,
+					'error'
+				);
 				onStatus('error', 'Could not play transformed audio');
 			}
 		});
@@ -91,33 +126,42 @@ export const AudioControls: React.FC<AudioControlsProps> = ({
 		return window.btoa(binary);
 	};
 
-	// Play transformed audio
+	// Play transformed audio using HTML Audio element (more reliable for MP3)
 	const playTransformedAudio = useCallback(
 		async (audioBase64: string) => {
-			if (!audioContextRef.current) return;
-
 			try {
-				// Decode base64 to array buffer
+				console.log(`🎵 Playing audio: ${((audioBase64.length * 0.75) / 1024).toFixed(1)}KB`);
+
+				// Decode base64 to binary data
 				const binaryString = window.atob(audioBase64);
 				const bytes = new Uint8Array(binaryString.length);
 				for (let i = 0; i < binaryString.length; i++) {
 					bytes[i] = binaryString.charCodeAt(i);
 				}
 
-				// Create audio buffer and play
-				const audioBuffer = await audioContextRef.current.decodeAudioData(bytes.buffer);
-				const source = audioContextRef.current.createBufferSource();
-				const gainNode = audioContextRef.current.createGain();
+				// Create blob and audio element
+				const audioBlob = new Blob([bytes], { type: 'audio/mpeg' });
+				const audioUrl = URL.createObjectURL(audioBlob);
+				const audio = new Audio();
 
-				source.buffer = audioBuffer;
-				gainNode.gain.value = testVolume / 100;
+				audio.volume = testVolume / 100;
+				audio.src = audioUrl;
 
-				source.connect(gainNode);
-				gainNode.connect(audioContextRef.current.destination);
+				// Clean up URL when done
+				audio.addEventListener('ended', () => URL.revokeObjectURL(audioUrl));
+				audio.addEventListener('error', () => {
+					URL.revokeObjectURL(audioUrl);
+					throw new Error('Audio playback failed');
+				});
 
-				source.start();
+				// Play the audio
+				await audio.play();
+				console.log('✅ Audio playing successfully');
 			} catch (error) {
-				console.error('Error playing transformed audio:', error);
+				console.error('❌ Audio playback error:', error);
+				if (error instanceof Error && error.name === 'NotAllowedError') {
+					throw new Error('Audio blocked by browser - click anywhere on the page first, then try again');
+				}
 				throw error;
 			}
 		},
@@ -130,7 +174,7 @@ export const AudioControls: React.FC<AudioControlsProps> = ({
 		onLog(`Voice settings updated: Voice ID: ${voiceSettings.voiceId}`, 'info');
 	}, [voiceSettings, updateVoiceSettings, onLog]);
 
-	// Test voice transformation
+	// Test voice transformation with complete audio sample
 	const handleTestVoice = useCallback(async () => {
 		if (micPermission !== 'granted') {
 			onStatus('error', 'Microphone permission required for voice testing');
@@ -148,22 +192,32 @@ export const AudioControls: React.FC<AudioControlsProps> = ({
 		onLog('🎙️ Recording voice sample for transformation test', 'info');
 
 		try {
+			const audioChunks: number[][] = [];
+
+			// Start recording but collect all chunks
 			await startRecording((audioData: number[]) => {
-				// Send audio data to server for voice transformation
-				sendAudioStream({
-					audioData,
-					voiceId: voiceSettings.voiceId,
-				});
+				audioChunks.push(audioData);
+				onLog(`📊 Collected audio chunk: ${audioData.length} bytes`, 'info');
 			});
 
 			onRecordingChange(true);
 
-			// Auto-stop after 3 seconds
+			// Auto-stop after 3 seconds and process the complete sample
 			setTimeout(() => {
 				stopRecording();
 				onRecordingChange(false);
-				onLog('🔄 Processing voice transformation...', 'info');
-				onStatus('info', 'Processing voice transformation...');
+				onLog('🔄 Processing complete voice sample...', 'info');
+				onStatus('info', 'Processing complete voice sample...');
+
+				// Combine all audio chunks into one complete sample
+				const completeAudio = audioChunks.flat();
+				onLog(`🎵 Sending complete sample: ${completeAudio.length} bytes`, 'info');
+
+				// Send the complete audio sample for transformation
+				sendAudioStream({
+					audioData: completeAudio,
+					voiceId: voiceSettings.voiceId,
+				});
 			}, 3000);
 		} catch (error) {
 			const errorMessage = error instanceof Error ? error.message : 'Unknown error';
@@ -199,6 +253,45 @@ export const AudioControls: React.FC<AudioControlsProps> = ({
 			onStatus('error', 'Microphone permission denied');
 		}
 	}, [onStatus]);
+
+	// Test basic audio playback with a simple beep
+	const testBasicAudio = useCallback(async () => {
+		try {
+			console.log('🎵 DEBUG: Testing basic audio playback...');
+			onLog('🧪 Testing basic audio playback...', 'info');
+
+			// Create a simple audio context beep to test if audio works at all
+			if (!audioContextRef.current) {
+				audioContextRef.current = new (window.AudioContext || (window as any).webkitAudioContext)();
+			}
+
+			// Resume audio context if suspended
+			if (audioContextRef.current.state === 'suspended') {
+				await audioContextRef.current.resume();
+			}
+
+			// Create a simple 440Hz beep for 0.5 seconds
+			const oscillator = audioContextRef.current.createOscillator();
+			const gainNode = audioContextRef.current.createGain();
+
+			oscillator.connect(gainNode);
+			gainNode.connect(audioContextRef.current.destination);
+
+			oscillator.frequency.value = 440; // A4 note
+			oscillator.type = 'sine';
+
+			gainNode.gain.value = (testVolume / 100) * 0.1; // Quiet beep
+
+			oscillator.start();
+			oscillator.stop(audioContextRef.current.currentTime + 0.5);
+
+			onLog('✅ Basic audio test completed - if you heard a beep, audio works!', 'success');
+			console.log('🎵 DEBUG: Basic audio test completed');
+		} catch (error) {
+			console.error('🎵 DEBUG: Basic audio test failed:', error);
+			onLog('❌ Basic audio test failed - audio might be blocked', 'error');
+		}
+	}, [testVolume, onLog]);
 
 	// Get status indicators
 	const getMicrophoneStatus = () => {
@@ -251,7 +344,13 @@ export const AudioControls: React.FC<AudioControlsProps> = ({
 				</button>
 
 				{micPermission === 'granted' && !isTestingVoice && (
-					<p className='test-instructions'>Click to record a 3-second sample and hear your transformed voice</p>
+					<p className='test-instructions'>
+						Click to record a complete 3-second sample, then hear your transformed voice
+						<br />
+						<small style={{ opacity: 0.8 }}>
+							Note: Complete sample prevents choppy audio • MP3 playback for compatibility
+						</small>
+					</p>
 				)}
 
 				{micPermission !== 'granted' && (
@@ -277,6 +376,16 @@ export const AudioControls: React.FC<AudioControlsProps> = ({
 						onChange={(e) => handleVolumeChange(parseInt(e.target.value))}
 					/>
 					<span className='range-value'>{testVolume}%</span>
+				</div>
+
+				{/* Audio Test Button */}
+				<div style={{ marginTop: '10px' }}>
+					<button className='btn btn-sm btn-outline' onClick={testBasicAudio} type='button'>
+						🔊 Test Audio
+					</button>
+					<small style={{ display: 'block', marginTop: '5px', opacity: 0.8 }}>
+						Quick test to verify browser audio works
+					</small>
 				</div>
 			</div>
 
