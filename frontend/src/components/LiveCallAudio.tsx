@@ -1,4 +1,3 @@
-import * as alawmulaw from 'alawmulaw';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { IncomingCallAudioData } from '../types';
 
@@ -8,6 +7,33 @@ interface LiveCallAudioProps {
 	isCallActive: boolean;
 	currentStreamSid: string | null;
 	onIncomingAudio: (handler: (data: IncomingCallAudioData) => void) => void;
+}
+
+// Custom μ-law decoder (replacing alawmulaw package)
+function muLawToLinear(muLawByte: number): number {
+	const BIAS = 0x84;
+	const CLIP = 32635;
+
+	muLawByte = ~muLawByte;
+	const sign = muLawByte & 0x80 ? -1 : 1;
+	const exponent = (muLawByte >> 4) & 0x07;
+	const mantissa = muLawByte & 0x0f;
+
+	let sample = mantissa << (exponent + 3);
+	sample += BIAS;
+	if (exponent !== 0) {
+		sample += 1 << (exponent + 2);
+	}
+
+	return sign * Math.min(sample, CLIP);
+}
+
+function muLawToPCM(muLawData: Uint8Array): Int16Array {
+	const pcmData = new Int16Array(muLawData.length);
+	for (let i = 0; i < muLawData.length; i++) {
+		pcmData[i] = muLawToLinear(muLawData[i]);
+	}
+	return pcmData;
 }
 
 export function LiveCallAudio({
@@ -22,7 +48,6 @@ export function LiveCallAudio({
 
 	// Audio references
 	const audioContextRef = useRef<AudioContext | null>(null);
-	const mediaRecorderRef = useRef<MediaRecorder | null>(null);
 	const streamRef = useRef<MediaStream | null>(null);
 
 	// Initialize audio context
@@ -38,13 +63,23 @@ export function LiveCallAudio({
 		initAudioContext();
 
 		return () => {
+			// Clear interval directly
+			if (processingIntervalRef.current) {
+				clearInterval(processingIntervalRef.current);
+				processingIntervalRef.current = null;
+			}
 			if (audioContextRef.current) {
 				audioContextRef.current.close();
 			}
 		};
 	}, []);
 
-	// Handle incoming audio from the called person
+	// Audio queue for smooth playback
+	const audioQueueRef = useRef<Float32Array[]>([]);
+	const nextPlayTimeRef = useRef<number>(0);
+	const processingIntervalRef = useRef<number | null>(null);
+
+	// Handle incoming audio from the called person with buffering
 	const playIncomingAudio = useCallback(
 		async (audioBase64: string) => {
 			if (!audioContextRef.current) return;
@@ -57,8 +92,8 @@ export function LiveCallAudio({
 					muLawData[i] = binaryString.charCodeAt(i);
 				}
 
-				// Convert μ-law to 16-bit PCM using the alawmulaw library
-				const pcmInt16 = alawmulaw.mulaw.decode(muLawData);
+				// Convert μ-law to 16-bit PCM using custom decoder
+				const pcmInt16 = muLawToPCM(muLawData);
 
 				// Convert Int16Array to Float32Array for Web Audio API (normalize to [-1, 1])
 				const pcmFloat32 = new Float32Array(pcmInt16.length);
@@ -66,38 +101,68 @@ export function LiveCallAudio({
 					pcmFloat32[i] = pcmInt16[i] / 32768.0;
 				}
 
-				// Create audio buffer
-				const sampleRate = 8000; // Twilio uses 8kHz
-				const numChannels = 1; // Mono
-				const audioBuffer = audioContextRef.current.createBuffer(numChannels, pcmFloat32.length, sampleRate);
-				audioBuffer.copyToChannel(pcmFloat32, 0);
+				// Add to audio queue
+				audioQueueRef.current.push(pcmFloat32);
 
-				// Create source and gain nodes
-				const source = audioContextRef.current.createBufferSource();
-				const gainNode = audioContextRef.current.createGain();
-
-				source.buffer = audioBuffer;
-				gainNode.gain.value = volume;
-
-				source.connect(gainNode);
-				gainNode.connect(audioContextRef.current.destination);
-
-				source.start();
+				// Start processing interval if not already running
+				if (!processingIntervalRef.current) {
+					processingIntervalRef.current = setInterval(() => {
+						processAudioQueue();
+					}, 50);
+					console.log('🔊 Started audio processing interval');
+				}
 			} catch (error) {
-				console.error('❌ Error playing incoming audio:', error);
+				console.error('❌ Error processing incoming audio:', error);
 			}
 		},
 		[volume]
 	);
 
-	// Start recording user's microphone
+	// Process audio queue (non-recursive)
+	const processAudioQueue = useCallback(() => {
+		if (!audioContextRef.current || audioQueueRef.current.length === 0) {
+			return;
+		}
+
+		const sampleRate = 8000; // Twilio uses 8kHz
+		const audioChunk = audioQueueRef.current.shift()!;
+
+		// Create audio buffer for this chunk
+		const audioBuffer = audioContextRef.current.createBuffer(1, audioChunk.length, sampleRate);
+		audioBuffer.copyToChannel(audioChunk, 0);
+
+		// Create source and gain nodes
+		const source = audioContextRef.current.createBufferSource();
+		const gainNode = audioContextRef.current.createGain();
+
+		source.buffer = audioBuffer;
+		gainNode.gain.value = volume;
+
+		source.connect(gainNode);
+		gainNode.connect(audioContextRef.current.destination);
+
+		// Calculate timing for smooth playback
+		const currentTime = audioContextRef.current.currentTime;
+		const startTime = Math.max(currentTime, nextPlayTimeRef.current);
+		const duration = audioBuffer.duration;
+
+		// Schedule when this chunk should start
+		source.start(startTime);
+
+		// Update next play time for seamless continuation
+		nextPlayTimeRef.current = startTime + duration;
+
+		console.log(`🔊 Playing audio chunk: ${audioChunk.length} samples, ${duration.toFixed(3)}s`);
+	}, [volume]);
+
+	// Start recording user's microphone using raw PCM (same as testing mode)
 	const startRecording = useCallback(async () => {
 		if (!currentStreamSid) return;
 
 		try {
 			const stream = await navigator.mediaDevices.getUserMedia({
 				audio: {
-					sampleRate: 8000,
+					sampleRate: 8000, // Match Twilio's sample rate for real calls
 					channelCount: 1,
 					echoCancellation: true,
 					noiseSuppression: true,
@@ -106,30 +171,39 @@ export function LiveCallAudio({
 
 			streamRef.current = stream;
 
-			const mediaRecorder = new MediaRecorder(stream, {
-				mimeType: 'audio/webm;codecs=opus',
-			});
+			// Use Web Audio API for raw PCM capture (same as testing mode)
+			const audioContext = new (window.AudioContext || (window as any).webkitAudioContext)();
+			const source = audioContext.createMediaStreamSource(stream);
+			const scriptProcessor = audioContext.createScriptProcessor(4096, 1, 1);
 
-			mediaRecorderRef.current = mediaRecorder;
+			source.connect(scriptProcessor);
+			scriptProcessor.connect(audioContext.destination);
 
-			mediaRecorder.ondataavailable = (event) => {
-				if (event.data.size > 0 && currentStreamSid) {
-					// Convert audio blob to base64
-					const reader = new FileReader();
-					reader.onload = () => {
-						const arrayBuffer = reader.result as ArrayBuffer;
-						const base64 = btoa(String.fromCharCode(...new Uint8Array(arrayBuffer)));
-						onSendAudio(currentStreamSid, base64);
-					};
-					reader.readAsArrayBuffer(event.data);
+			scriptProcessor.onaudioprocess = (audioProcessingEvent) => {
+				if (currentStreamSid) {
+					const inputBuffer = audioProcessingEvent.inputBuffer;
+					const inputData = inputBuffer.getChannelData(0); // Get mono channel
+
+					// Convert Float32Array to Int16Array (PCM 16-bit)
+					const pcmData = new Int16Array(inputData.length);
+					for (let i = 0; i < inputData.length; i++) {
+						// Convert float [-1, 1] to int16 [-32768, 32767]
+						pcmData[i] = Math.max(-32768, Math.min(32767, inputData[i] * 32767));
+					}
+
+					// Convert to base64 for transmission
+					const pcmBuffer = new Uint8Array(pcmData.buffer);
+					const base64 = btoa(String.fromCharCode(...pcmBuffer));
+					onSendAudio(currentStreamSid, base64);
 				}
 			};
 
-			// Record in small chunks for real-time streaming
-			mediaRecorder.start(100); // 100ms chunks
-			setIsRecording(true);
+			// Store processor reference for cleanup
+			(audioContext as any).scriptProcessor = scriptProcessor;
+			audioContextRef.current = audioContext;
 
-			console.log('🎤 Started recording microphone');
+			setIsRecording(true);
+			console.log('🎤 Started recording microphone with raw PCM (8kHz)');
 		} catch (error) {
 			console.error('❌ Failed to start recording:', error);
 		}
@@ -137,17 +211,33 @@ export function LiveCallAudio({
 
 	// Stop recording
 	const stopRecording = useCallback(() => {
-		if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
-			mediaRecorderRef.current.stop();
+		// Close Web Audio API components
+		if (audioContextRef.current) {
+			// Disconnect script processor
+			const scriptProcessor = (audioContextRef.current as any).scriptProcessor;
+			if (scriptProcessor) {
+				scriptProcessor.disconnect();
+			}
+			audioContextRef.current.close();
+			audioContextRef.current = null;
 		}
 
+		// Stop media stream
 		if (streamRef.current) {
 			streamRef.current.getTracks().forEach((track) => track.stop());
 			streamRef.current = null;
 		}
 
+		// Stop audio processing and clear queue
+		if (processingIntervalRef.current) {
+			clearInterval(processingIntervalRef.current);
+			processingIntervalRef.current = null;
+		}
+		audioQueueRef.current = [];
+		nextPlayTimeRef.current = 0;
+
 		setIsRecording(false);
-		console.log('🛑 Stopped recording microphone');
+		console.log('🛑 Stopped recording microphone and cleared audio queue');
 	}, []);
 
 	// Set up incoming audio handler
@@ -160,6 +250,19 @@ export function LiveCallAudio({
 
 		onIncomingAudio(handleIncomingAudio);
 	}, [currentStreamSid, isCallActive, playIncomingAudio, onIncomingAudio]);
+
+	// Clear audio queue when call becomes inactive
+	useEffect(() => {
+		if (!isCallActive) {
+			if (processingIntervalRef.current) {
+				clearInterval(processingIntervalRef.current);
+				processingIntervalRef.current = null;
+			}
+			audioQueueRef.current = [];
+			nextPlayTimeRef.current = 0;
+			console.log('📞 Call ended - cleared audio queue');
+		}
+	}, [isCallActive]);
 
 	return (
 		<div className='bg-white rounded-lg shadow-md p-6 mb-6'>

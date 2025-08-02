@@ -156,12 +156,12 @@ export class EnhancedVoiceTransformService {
 	 * Create a proper WAV file buffer from raw audio data
 	 */
 	private createWavBuffer(audioData: Buffer): Buffer {
-		const sampleRate = 8000; // Twilio sends 8kHz audio
+		const sampleRate = 16000; // Frontend sends 16kHz raw PCM audio
 		const numChannels = 1; // Mono
 		const bitsPerSample = 16; // 16-bit
 
-		// Convert μ-law to PCM (simplified conversion)
-		const pcmData = this.muLawToPCM(audioData);
+		// audioData is already raw PCM from frontend, no μ-law conversion needed
+		const pcmData = audioData;
 
 		// Create WAV header
 		const wavHeader = Buffer.alloc(44);
@@ -199,43 +199,6 @@ export class EnhancedVoiceTransformService {
 		wavHeader.writeUInt32LE(pcmData.length, offset);
 
 		return Buffer.concat([wavHeader, pcmData]);
-	}
-
-	/**
-	 * Convert μ-law encoded audio to PCM
-	 */
-	private muLawToPCM(muLawData: Buffer): Buffer {
-		const pcmData = Buffer.alloc(muLawData.length * 2); // 16-bit PCM
-
-		for (let i = 0; i < muLawData.length; i++) {
-			const muLawByte = muLawData[i];
-			// Simplified μ-law to linear conversion
-			const linear = this.muLawToLinear(muLawByte);
-			pcmData.writeInt16LE(linear, i * 2);
-		}
-
-		return pcmData;
-	}
-
-	/**
-	 * Convert single μ-law byte to linear PCM value
-	 */
-	private muLawToLinear(muLawByte: number): number {
-		const BIAS = 0x84;
-		const CLIP = 32635;
-
-		muLawByte = ~muLawByte;
-		const sign = muLawByte & 0x80 ? -1 : 1;
-		const exponent = (muLawByte >> 4) & 0x07;
-		const mantissa = muLawByte & 0x0f;
-
-		let sample = mantissa << (exponent + 3);
-		sample += BIAS;
-		if (exponent !== 0) {
-			sample += 1 << (exponent + 2);
-		}
-
-		return sign * Math.min(sample, CLIP);
 	}
 
 	/**

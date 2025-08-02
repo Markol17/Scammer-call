@@ -17,11 +17,6 @@ const App: React.FC = () => {
 		isRecording: false,
 		isConnected: false,
 		connectionStatus: { server: false, twilio: false },
-		voiceSettings: {
-			voiceId: '21m00Tcm4TlvDq8ikWAM',
-			stability: 0.75,
-			clarity: 0.75,
-		},
 		logs: [],
 		availableVoices: [],
 	});
@@ -31,7 +26,7 @@ const App: React.FC = () => {
 		message: string;
 	} | null>(null);
 
-	const { isConnected, onError } = useSocket();
+	const { isConnected, onError, voiceSettings, updateVoiceSettings } = useSocket();
 	const { isCallActive, currentStreamSid, sendOutgoingAudio, onCallConnected, onIncomingAudio, onCallEnded } =
 		useLiveCall();
 
@@ -95,13 +90,6 @@ const App: React.FC = () => {
 		setTimeout(() => setStatusMessage(null), 5000);
 	}, []);
 
-	const updateVoiceSettings = useCallback((settings: Partial<typeof appState.voiceSettings>) => {
-		setAppState((prev) => ({
-			...prev,
-			voiceSettings: { ...prev.voiceSettings, ...settings },
-		}));
-	}, []);
-
 	const setRecording = useCallback((isRecording: boolean) => {
 		setAppState((prev) => ({ ...prev, isRecording }));
 	}, []);
@@ -163,7 +151,7 @@ const App: React.FC = () => {
 				<CallControls onLog={addLog} onStatus={showStatus} />
 
 				<VoiceSettings
-					voiceSettings={appState.voiceSettings}
+					voiceSettings={voiceSettings}
 					availableVoices={appState.availableVoices}
 					onVoiceSettingsChange={updateVoiceSettings}
 					onLog={addLog}
@@ -181,7 +169,7 @@ const App: React.FC = () => {
 				<AudioControls
 					isRecording={appState.isRecording}
 					onRecordingChange={setRecording}
-					voiceSettings={appState.voiceSettings}
+					voiceSettings={voiceSettings}
 					onLog={addLog}
 					onStatus={showStatus}
 				/>

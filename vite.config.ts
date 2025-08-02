@@ -16,11 +16,10 @@ export default defineConfig({
 				target: 'http://localhost:3000',
 				changeOrigin: true,
 			},
-			// Socket.io HTTP polling endpoints (WebSocket disabled)
-			'/socket.io': {
-				target: 'http://localhost:3000',
-				changeOrigin: true,
-				// ws: true removed since we're using polling only
+			// Raw WebSocket endpoint for web app
+			'/ws': {
+				target: 'ws://localhost:3000',
+				ws: true,
 			},
 		},
 	},

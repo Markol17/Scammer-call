@@ -13,41 +13,47 @@ export const useAudio = () => {
 				audio: {
 					echoCancellation: true,
 					noiseSuppression: true,
-					sampleRate: 44100,
+					sampleRate: 16000, // Match server expectation
 				},
 			});
 
 			setAudioStream(stream);
 
-			// Set up audio context for visualization
+			// Set up audio context for raw PCM capture
 			const context = new (window.AudioContext || (window as any).webkitAudioContext)();
 			const analyserNode = context.createAnalyser();
 			const source = context.createMediaStreamSource(stream);
+
+			// Create a ScriptProcessorNode to capture raw PCM audio
+			const scriptProcessor = context.createScriptProcessor(4096, 1, 1);
+
 			source.connect(analyserNode);
+			source.connect(scriptProcessor);
+			scriptProcessor.connect(context.destination);
+
 			analyserNode.fftSize = 256;
 
 			setAudioContext(context);
 			setAnalyser(analyserNode);
 
-			// Set up media recorder for audio data
-			const mediaRecorder = new MediaRecorder(stream, {
-				mimeType: 'audio/webm;codecs=opus',
-			});
+			// Capture raw PCM audio data
+			scriptProcessor.onaudioprocess = (audioProcessingEvent) => {
+				if (onAudioData) {
+					const inputBuffer = audioProcessingEvent.inputBuffer;
+					const inputData = inputBuffer.getChannelData(0); // Get mono channel
 
-			mediaRecorder.ondataavailable = (event) => {
-				if (event.data.size > 0 && onAudioData) {
-					const reader = new FileReader();
-					reader.onload = () => {
-						const arrayBuffer = reader.result as ArrayBuffer;
-						const uint8Array = new Uint8Array(arrayBuffer);
-						onAudioData(Array.from(uint8Array));
-					};
-					reader.readAsArrayBuffer(event.data);
+					// Convert Float32Array to Int16Array (PCM 16-bit)
+					const pcmData = new Int16Array(inputData.length);
+					for (let i = 0; i < inputData.length; i++) {
+						// Convert float [-1, 1] to int16 [-32768, 32767]
+						pcmData[i] = Math.max(-32768, Math.min(32767, inputData[i] * 32767));
+					}
+
+					// Convert to regular number array for transmission
+					onAudioData(Array.from(new Uint8Array(pcmData.buffer)));
 				}
 			};
 
-			mediaRecorder.start(100); // Collect data every 100ms
-			mediaRecorderRef.current = mediaRecorder;
 			setIsRecording(true);
 
 			return { stream, context, analyser: analyserNode };

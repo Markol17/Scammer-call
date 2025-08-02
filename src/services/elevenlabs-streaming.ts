@@ -150,9 +150,9 @@ export class ElevenLabsStreamingService {
 					// Convert base64 to buffer and push to stream
 					const audioBuffer = Buffer.from(audioBase64, 'base64');
 
-					// Convert μ-law to PCM for ElevenLabs (if needed)
-					const pcmBuffer = this.muLawToPCM(audioBuffer);
-					const wavBuffer = this.createWavBuffer(pcmBuffer);
+					// audioBuffer is now raw PCM from frontend (8kHz, 16-bit, mono)
+					// No μ-law conversion needed for real calls anymore
+					const wavBuffer = this.createWavBuffer(audioBuffer);
 
 					audioStream.push(wavBuffer);
 					console.log('🎤 Sent audio to ElevenLabs stream:', audioBase64.length, 'chars');
@@ -178,42 +178,6 @@ export class ElevenLabsStreamingService {
 				audioStream.push(null); // End the stream
 			},
 		};
-	}
-
-	/**
-	 * Convert μ-law encoded audio to PCM (same as the existing service)
-	 */
-	private muLawToPCM(muLawData: Buffer): Buffer {
-		const pcmData = Buffer.alloc(muLawData.length * 2); // 16-bit PCM
-
-		for (let i = 0; i < muLawData.length; i++) {
-			const muLawByte = muLawData[i];
-			const linear = this.muLawToLinear(muLawByte);
-			pcmData.writeInt16LE(linear, i * 2);
-		}
-
-		return pcmData;
-	}
-
-	/**
-	 * Convert single μ-law byte to linear PCM value
-	 */
-	private muLawToLinear(muLawByte: number): number {
-		const BIAS = 0x84;
-		const CLIP = 32635;
-
-		muLawByte = ~muLawByte;
-		const sign = muLawByte & 0x80 ? -1 : 1;
-		const exponent = (muLawByte >> 4) & 0x07;
-		const mantissa = muLawByte & 0x0f;
-
-		let sample = mantissa << (exponent + 3);
-		sample += BIAS;
-		if (exponent !== 0) {
-			sample += 1 << (exponent + 2);
-		}
-
-		return sign * Math.min(sample, CLIP);
 	}
 
 	/**

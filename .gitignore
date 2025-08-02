@@ -133,3 +133,7 @@ storybook-static
 !README.md
 !CHANGELOG.md
 !LICENSE
+
+# Debug files
+debug-input-*.wav
+debug-output-*.wav

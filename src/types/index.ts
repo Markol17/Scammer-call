@@ -41,6 +41,7 @@ export interface AudioStreamData {
 	audioData: number[];
 	voiceId: string;
 	timestamp: number;
+	voiceSettings: VoiceSettings;
 }
 
 export interface TransformedAudioData {

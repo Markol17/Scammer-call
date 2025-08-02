@@ -1,4 +1,3 @@
-import { io, Socket } from 'socket.io-client';
 import {
 	AudioStreamData,
 	CallConnectedData,
@@ -6,89 +5,105 @@ import {
 	IncomingCallAudioData,
 	OutgoingAudioData,
 	TransformedAudioData,
-	VoiceSettings,
 } from '../types';
 
 class SocketService {
-	private socket: Socket | null = null;
+	private socket: WebSocket | null = null;
 	private callbacks: Map<string, Function[]> = new Map();
+	private reconnectAttempts = 0;
+	private maxReconnectAttempts = 5;
+	private reconnectDelay = 1000;
+	private isConnecting = false;
 
 	connect(): void {
-		// Socket.io will automatically use the correct URL with proxy
-		// Force polling transport to avoid WebSocket handshake errors
-		this.socket = io({
-			transports: ['polling'], // Start with polling only
-			upgrade: false, // Disable automatic WebSocket upgrade
-			rememberUpgrade: false, // Don't remember successful upgrades
-		});
+		if (this.isConnecting || (this.socket && this.socket.readyState === WebSocket.CONNECTING)) {
+			return;
+		}
 
-		this.socket.on('connect', () => {
-			console.log('Connected to server');
-			this.emit('connect');
-		});
+		this.isConnecting = true;
 
-		this.socket.on('disconnect', () => {
-			console.log('Disconnected from server');
-			this.emit('disconnect');
-		});
+		// Use raw WebSocket for direct, lightweight communication
+		const wsUrl = `${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${window.location.host}/ws`;
 
-		this.socket.on('transformed-audio', (data: TransformedAudioData) => {
-			console.log('🎵 SOCKET: Received transformed-audio event:', {
-				dataSize: data.audioData ? data.audioData.byteLength : 'null',
-				timestamp: data.timestamp,
-				audioDataType: typeof data.audioData,
-			});
-			this.emit('transformed-audio', data);
-		});
+		console.log('🔗 Connecting to WebSocket:', wsUrl);
+		this.socket = new WebSocket(wsUrl);
 
-		// Handle call connection events
-		this.socket.on('call-connected', (data: CallConnectedData) => {
-			console.log('Call connected:', data);
-			this.emit('call-connected', data);
-		});
+		this.socket.onopen = () => {
+			console.log('🚀 Raw WebSocket connected - optimal for real-time audio');
+			this.isConnecting = false;
+			this.reconnectAttempts = 0;
+			this.triggerCallbacks('connect', null);
+		};
 
-		// Handle incoming audio from the called person
-		this.socket.on('incoming-call-audio', (data: IncomingCallAudioData) => {
-			this.emit('incoming-call-audio', data);
-		});
+		this.socket.onmessage = (event) => {
+			try {
+				const { type, data } = JSON.parse(event.data);
+				console.log('📡 WebSocket message received:', type);
+				this.triggerCallbacks(type, data);
+			} catch (error) {
+				console.error('❌ Failed to parse WebSocket message:', error);
+			}
+		};
 
-		// Handle call ended events
-		this.socket.on('call-ended', (data: CallEndedData) => {
-			console.log('Call ended:', data);
-			this.emit('call-ended', data);
-		});
+		this.socket.onclose = (event) => {
+			console.log('📴 WebSocket disconnected, code:', event.code, 'reason:', event.reason);
+			this.isConnecting = false;
+			this.socket = null;
+			this.triggerCallbacks('disconnect', { code: event.code, reason: event.reason });
 
-		this.socket.on('error', (error: { message: string }) => {
-			console.error('Socket error:', error);
-			this.emit('error', error);
-		});
+			// Auto-reconnect logic
+			if (this.reconnectAttempts < this.maxReconnectAttempts) {
+				this.reconnectAttempts++;
+				console.log(
+					`🔄 Attempting to reconnect (${this.reconnectAttempts}/${this.maxReconnectAttempts}) in ${this.reconnectDelay}ms...`
+				);
+				setTimeout(() => {
+					this.connect();
+				}, this.reconnectDelay);
+				this.reconnectDelay = Math.min(this.reconnectDelay * 2, 10000); // Exponential backoff, max 10s
+			} else {
+				console.error('❌ Max reconnection attempts reached');
+				this.triggerCallbacks('connect_error', { message: 'Max reconnection attempts reached' });
+			}
+		};
+
+		this.socket.onerror = (error) => {
+			console.error('❌ WebSocket error:', error);
+			this.isConnecting = false;
+			this.triggerCallbacks('connect_error', error);
+		};
 	}
 
 	disconnect(): void {
 		if (this.socket) {
-			this.socket.disconnect();
+			this.socket.close();
 			this.socket = null;
 		}
+		this.callbacks.clear();
+		this.reconnectAttempts = 0;
 	}
 
+	// Send structured message via WebSocket
+	private send(type: string, data: any): void {
+		if (this.socket && this.socket.readyState === WebSocket.OPEN) {
+			const message = JSON.stringify({ type, data });
+			this.socket.send(message);
+		} else {
+			console.warn('⚠️ WebSocket not connected, cannot send message:', type);
+		}
+	}
+
+	// Send audio stream to server
 	sendAudioStream(data: AudioStreamData): void {
-		if (this.socket) {
-			this.socket.emit('audio-stream', data);
-		}
+		this.send('audio-stream', data);
 	}
 
-	updateVoiceSettings(settings: VoiceSettings): void {
-		if (this.socket) {
-			this.socket.emit('voice-settings', settings);
-		}
-	}
-
+	// Send outgoing audio (user's voice for transformation)
 	sendOutgoingAudio(data: OutgoingAudioData): void {
-		if (this.socket) {
-			this.socket.emit('outgoing-audio', data);
-		}
+		this.send('outgoing-audio', data);
 	}
 
+	// Event listener management
 	on(event: string, callback: Function): void {
 		if (!this.callbacks.has(event)) {
 			this.callbacks.set(event, []);
@@ -97,29 +112,68 @@ class SocketService {
 	}
 
 	off(event: string, callback?: Function): void {
-		if (callback) {
-			const callbacks = this.callbacks.get(event);
-			if (callbacks) {
-				const index = callbacks.indexOf(callback);
-				if (index > -1) {
-					callbacks.splice(index, 1);
-				}
-			}
-		} else {
+		if (!callback) {
 			this.callbacks.delete(event);
+			return;
+		}
+
+		const callbacks = this.callbacks.get(event);
+		if (callbacks) {
+			const index = callbacks.indexOf(callback);
+			if (index > -1) {
+				callbacks.splice(index, 1);
+			}
 		}
 	}
 
-	private emit(event: string, data?: unknown): void {
+	private triggerCallbacks(event: string, data: any): void {
 		const callbacks = this.callbacks.get(event);
 		if (callbacks) {
-			callbacks.forEach((callback) => callback(data));
+			callbacks.forEach((callback) => {
+				try {
+					callback(data);
+				} catch (error) {
+					console.error(`❌ Error in ${event} callback:`, error);
+				}
+			});
 		}
+	}
+
+	// Convenience methods for common events
+	onTransformedAudio(callback: (data: TransformedAudioData) => void): void {
+		this.on('transformed-audio', callback);
+	}
+
+	onCallConnected(callback: (data: CallConnectedData) => void): void {
+		this.on('call-connected', callback);
+	}
+
+	onIncomingCallAudio(callback: (data: IncomingCallAudioData) => void): void {
+		this.on('incoming-call-audio', callback);
+	}
+
+	onCallEnded(callback: (data: CallEndedData) => void): void {
+		this.on('call-ended', callback);
+	}
+
+	onConnect(callback: () => void): void {
+		this.on('connect', callback);
+	}
+
+	onDisconnect(callback: (data: any) => void): void {
+		this.on('disconnect', callback);
+	}
+
+	onError(callback: (error: any) => void): void {
+		this.on('connect_error', callback);
+		this.on('error', callback);
 	}
 
 	isConnected(): boolean {
-		return this.socket?.connected ?? false;
+		return this.socket !== null && this.socket.readyState === WebSocket.OPEN;
 	}
 }
 
+// Export a singleton instance
 export const socketService = new SocketService();
+export default socketService;

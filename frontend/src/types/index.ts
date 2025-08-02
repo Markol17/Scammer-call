@@ -37,6 +37,7 @@ export interface AudioStreamData {
 	audioData: number[];
 	voiceId: string;
 	timestamp: number;
+	voiceSettings: VoiceSettings;
 }
 
 export interface TransformedAudioData {
@@ -79,7 +80,6 @@ export interface AppState {
 	isRecording: boolean;
 	isConnected: boolean;
 	connectionStatus: ConnectionStatus;
-	voiceSettings: VoiceSettings;
 	logs: LogEntry[];
 	availableVoices: Voice[];
 }

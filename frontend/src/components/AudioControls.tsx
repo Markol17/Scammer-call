@@ -25,7 +25,7 @@ export const AudioControls: React.FC<AudioControlsProps> = ({
 
 	const audioContextRef = useRef<AudioContext | null>(null);
 	const { startRecording, stopRecording } = useAudio();
-	const { sendAudioStream, updateVoiceSettings, onTransformedAudio } = useSocket();
+	const { sendAudioStream, onTransformedAudio } = useSocket();
 
 	// Initialize Audio Context and check microphone permissions
 	useEffect(() => {
@@ -91,17 +91,36 @@ export const AudioControls: React.FC<AudioControlsProps> = ({
 			onLog('✅ Voice transformation received! Analyzing data...', 'success');
 
 			try {
-				// Convert ArrayBuffer to base64 for playback
-				const base64Audio = arrayBufferToBase64(data.audioData);
-				console.log('🔍 Audio analysis:', {
+				// Analyze audio format
+				const audioBytes = new Uint8Array(data.audioData);
+				const header = Array.from(audioBytes.slice(0, 12))
+					.map((b) => b.toString(16).padStart(2, '0'))
+					.join(' ');
+
+				// Detect audio format
+				let detectedFormat = 'unknown';
+				if (audioBytes[0] === 0xff && (audioBytes[1] & 0xe0) === 0xe0) {
+					detectedFormat = 'MP3';
+				} else if (
+					audioBytes[0] === 0x52 &&
+					audioBytes[1] === 0x49 &&
+					audioBytes[2] === 0x46 &&
+					audioBytes[3] === 0x46
+				) {
+					detectedFormat = 'WAV';
+				}
+
+				console.log('🔍 Audio format analysis:', {
 					size: `${(data.audioData.byteLength / 1024).toFixed(1)}KB`,
-					base64Length: base64Audio.length,
-					firstBytes: Array.from(new Uint8Array(data.audioData).slice(0, 8))
+					detectedFormat,
+					header,
+					firstBytes: Array.from(audioBytes.slice(0, 8))
 						.map((b) => b.toString(16).padStart(2, '0'))
 						.join(' '),
 				});
 
-				await playTransformedAudio(base64Audio);
+				// Try Web Audio API decoding first (more reliable)
+				await playTransformedAudioWebAPI(data.audioData, detectedFormat);
 				onStatus('success', 'Voice test completed - you should hear your transformed voice!');
 			} catch (error) {
 				console.error('🎵 REACT: Error in transformed audio handler:', error);
@@ -116,31 +135,76 @@ export const AudioControls: React.FC<AudioControlsProps> = ({
 		return cleanup;
 	}, [onTransformedAudio, onLog, onStatus]);
 
-	// Helper function to convert ArrayBuffer to base64
-	const arrayBufferToBase64 = (buffer: ArrayBuffer): string => {
-		const bytes = new Uint8Array(buffer);
-		let binary = '';
-		for (let i = 0; i < bytes.byteLength; i++) {
-			binary += String.fromCharCode(bytes[i]);
-		}
-		return window.btoa(binary);
-	};
-
-	// Play transformed audio using HTML Audio element (more reliable for MP3)
-	const playTransformedAudio = useCallback(
-		async (audioBase64: string) => {
+	// Play transformed audio using Web Audio API (more reliable decoding)
+	const playTransformedAudioWebAPI = useCallback(
+		async (audioArrayBuffer: ArrayBuffer, detectedFormat: string) => {
 			try {
-				console.log(`🎵 Playing audio: ${((audioBase64.length * 0.75) / 1024).toFixed(1)}KB`);
+				console.log(`🎵 Playing audio: ${(audioArrayBuffer.byteLength / 1024).toFixed(1)}KB (${detectedFormat})`);
 
-				// Decode base64 to binary data
-				const binaryString = window.atob(audioBase64);
-				const bytes = new Uint8Array(binaryString.length);
-				for (let i = 0; i < binaryString.length; i++) {
-					bytes[i] = binaryString.charCodeAt(i);
+				// Initialize audio context if needed
+				if (!audioContextRef.current) {
+					audioContextRef.current = new (window.AudioContext || (window as any).webkitAudioContext)();
 				}
 
-				// Create blob and audio element
-				const audioBlob = new Blob([bytes], { type: 'audio/mpeg' });
+				const audioContext = audioContextRef.current;
+				console.log('🎵 AudioContext sample rate:', audioContext.sampleRate);
+
+				// Resume audio context if suspended (required by some browsers)
+				if (audioContext.state === 'suspended') {
+					await audioContext.resume();
+				}
+
+				// Decode the audio data using Web Audio API
+				console.log('🔄 Decoding audio data...');
+				const audioBuffer = await audioContext.decodeAudioData(audioArrayBuffer.slice(0));
+
+				console.log('✅ Audio decoded successfully:', {
+					sampleRate: audioBuffer.sampleRate,
+					channels: audioBuffer.numberOfChannels,
+					duration: audioBuffer.duration.toFixed(2) + 's',
+					length: audioBuffer.length,
+				});
+
+				// Check for sample rate issues that cause "deep/slow" playback
+				if (audioBuffer.sampleRate < 16000) {
+					console.warn('⚠️ Low sample rate detected - this may cause deep/slow playback');
+				} else if (audioBuffer.sampleRate >= 22000) {
+					console.log('✅ High-quality sample rate detected');
+				}
+
+				// Create audio source and gain node
+				const source = audioContext.createBufferSource();
+				const gainNode = audioContext.createGain();
+
+				source.buffer = audioBuffer;
+				gainNode.gain.value = testVolume / 100;
+
+				source.connect(gainNode);
+				gainNode.connect(audioContext.destination);
+
+				// Play the audio
+				source.start();
+				console.log('✅ Audio playing via Web Audio API');
+			} catch (error) {
+				console.error('❌ Web Audio API playback failed:', error);
+				console.log('🔄 Falling back to HTML Audio element...');
+
+				// Fallback to HTML Audio element
+				await playTransformedAudioHTML(audioArrayBuffer, detectedFormat);
+			}
+		},
+		[testVolume]
+	);
+
+	// Fallback: Play transformed audio using HTML Audio element
+	const playTransformedAudioHTML = useCallback(
+		async (audioArrayBuffer: ArrayBuffer, detectedFormat: string) => {
+			try {
+				console.log(`🎵 Fallback: Playing via HTML Audio (${detectedFormat})`);
+
+				// Create blob with appropriate MIME type
+				const mimeType = detectedFormat === 'WAV' ? 'audio/wav' : 'audio/mpeg';
+				const audioBlob = new Blob([audioArrayBuffer], { type: mimeType });
 				const audioUrl = URL.createObjectURL(audioBlob);
 				const audio = new Audio();
 
@@ -151,14 +215,14 @@ export const AudioControls: React.FC<AudioControlsProps> = ({
 				audio.addEventListener('ended', () => URL.revokeObjectURL(audioUrl));
 				audio.addEventListener('error', () => {
 					URL.revokeObjectURL(audioUrl);
-					throw new Error('Audio playback failed');
+					throw new Error('HTML Audio playback failed');
 				});
 
 				// Play the audio
 				await audio.play();
-				console.log('✅ Audio playing successfully');
+				console.log('✅ Audio playing via HTML Audio element');
 			} catch (error) {
-				console.error('❌ Audio playback error:', error);
+				console.error('❌ HTML Audio playback error:', error);
 				if (error instanceof Error && error.name === 'NotAllowedError') {
 					throw new Error('Audio blocked by browser - click anywhere on the page first, then try again');
 				}
@@ -168,11 +232,10 @@ export const AudioControls: React.FC<AudioControlsProps> = ({
 		[testVolume]
 	);
 
-	// Update voice settings when they change
+	// Log voice settings changes for debugging
 	React.useEffect(() => {
-		updateVoiceSettings(voiceSettings);
 		onLog(`Voice settings updated: Voice ID: ${voiceSettings.voiceId}`, 'info');
-	}, [voiceSettings, updateVoiceSettings, onLog]);
+	}, [voiceSettings, onLog]);
 
 	// Test voice transformation with complete audio sample
 	const handleTestVoice = useCallback(async () => {
